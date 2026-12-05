@@ -37,6 +37,10 @@ OUTPUT_SENTINEL_NAME = ".tapo-nvr-output"
 DEFAULT_MIN_FREE_GB = 10
 DEFAULT_STALL_SECONDS = 300
 MIN_PUBLISH_AGE_SECONDS = 2
+# Orphaned segments (dropped from ffmpeg's list by a recorder restart) are only
+# treated as closed once they have been untouched for this long, so the segment
+# ffmpeg is still writing is never published mid-write.
+ORPHAN_MIN_AGE_SECONDS = 120
 PUBLISH_INTERVAL_SECONDS = 30
 FFMPEG_STOP_TIMEOUT_SECONDS = 15
 MAX_BACKOFF_SECONDS = 300
@@ -179,27 +183,51 @@ def _segment_list(staging: Path) -> Path:
 
 
 def closed_segments(staging: Path) -> list[Path]:
-    """Return segments that ffmpeg has written to its closed-segment list."""
+    """Return closed segments, including orphans left by segment-list truncation.
+
+    ffmpeg rewrites the segment list every time the recorder starts, so segments
+    written before a restart vanish from it. They are still complete files on
+    disk; without this fallback they are never published and never pruned, and
+    the staging directory grows without bound. Orphans younger than
+    ``ORPHAN_MIN_AGE_SECONDS`` are skipped because ffmpeg may still be writing
+    them.
+    """
     list_path = _segment_list(staging)
-    if not list_path.is_file():
-        return []
     paths: list[Path] = []
-    try:
-        lines = list_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    for line in lines:
-        name = line.split(",", 1)[0].strip().strip('"')
-        if not name:
-            continue
-        path = Path(name)
-        if not path.is_absolute():
-            path = staging / path
+    if list_path.is_file():
         try:
-            if path.is_file() and path.stat().st_size > 0 and FILE_RE.match(path.name):
-                paths.append(path)
+            lines = list_path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
-            continue
+            lines = []
+        for line in lines:
+            name = line.split(",", 1)[0].strip().strip('"')
+            if not name:
+                continue
+            path = Path(name)
+            if not path.is_absolute():
+                path = staging / path
+            try:
+                if path.is_file() and path.stat().st_size > 0 and FILE_RE.match(path.name):
+                    paths.append(path)
+            except OSError:
+                continue
+
+    listed = {path.name for path in paths}
+    current = time.time()
+    try:
+        for path in staging.iterdir():
+            if path.name in listed or not FILE_RE.match(path.name) or not path.is_file():
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if stat.st_size <= 0 or current - stat.st_mtime < ORPHAN_MIN_AGE_SECONDS:
+                continue
+            paths.append(path)
+    except OSError:
+        pass
+
     return sorted(set(paths), key=lambda path: _mtime(path, 0.0))
 
 

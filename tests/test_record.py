@@ -55,6 +55,27 @@ def test_closed_segments_reads_the_ffmpeg_list(tmp_path: Path) -> None:
     assert record.closed_segments(tmp_path) == [clip]
 
 
+def test_closed_segments_includes_orphans_left_by_a_recorder_restart(tmp_path: Path) -> None:
+    """A restart truncates ffmpeg's list; older closed files must still be found."""
+    listed = tmp_path / "20260101_010000.mp4"
+    listed.write_bytes(b"listed")
+    orphan = tmp_path / "20260101_000000.mp4"
+    orphan.write_bytes(b"orphan")
+    old = record.time.time() - 3600
+    os.utime(orphan, (old, old))
+    (tmp_path / record.SEGMENT_LIST_NAME).write_text(f'"{listed.name}"\n', encoding="utf-8")
+
+    assert record.closed_segments(tmp_path) == [orphan, listed]
+
+
+def test_closed_segments_skips_a_segment_still_being_written(tmp_path: Path) -> None:
+    live = tmp_path / "20260101_010000.mp4"
+    live.write_bytes(b"live")
+    (tmp_path / record.SEGMENT_LIST_NAME).write_text("", encoding="utf-8")
+
+    assert record.closed_segments(tmp_path) == []
+
+
 def test_acquire_lock_blocks_a_second_instance(tmp_path: Path) -> None:
     lock = record.acquire_lock(tmp_path)
 
